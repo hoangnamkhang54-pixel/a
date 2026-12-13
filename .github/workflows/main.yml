@@ -1,0 +1,30 @@
+# Build file .ipa (không ký) trên máy ảo macOS của GitHub
+name: Build IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cài XcodeGen
+        run: brew install xcodegen
+      - name: Tạo project Xcode
+        run: xcodegen generate
+      - name: Build bản Release (không ký)
+        run: |
+          xcodebuild -project DollyZoom.xcodeproj -scheme DollyZoom \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Đóng gói .ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/DollyZoom.app Payload/
+          zip -qr DollyZoom.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DollyZoom-ipa
+          path: DollyZoom.ipa
