@@ -71,6 +71,8 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private let motion = CMMotionManager()
     private var rollLP: Double?
     private var rollCorr = 0.0
+    private var rollSm = 0.0
+    private let recLock = NSLock()
 
     // ===== Ghi hình =====
     private var writer: AVAssetWriter?
@@ -145,13 +147,13 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         motion.deviceMotionUpdateInterval = 1.0 / 60.0
         motion.startDeviceMotionUpdates(to: OperationQueue()) { [weak self] m, _ in
             guard let self = self, let g = m?.gravity else { return }
-            if hypot(g.x, g.y) < 0.3 { return }
+            if hypot(g.x, g.y) < 0.6 { return }
             let a = atan2(g.x, -g.y)
             guard let lp = self.rollLP else { self.rollLP = a; return }
             var d = a - lp
             d = atan2(sin(d), cos(d))
             self.rollLP = lp + d * 0.04                     // thành phần chậm = hướng cố ý
-            self.rollCorr = max(-0.35, min(0.35, -d))       // thành phần nhanh = rung, bù ngược lại
+            self.rollCorr = max(-0.08, min(0.08, -d))       // thành phần nhanh = rung, bù ngược lại
         }
     }
 
@@ -229,7 +231,8 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         // 2) Tính cửa sổ cắt
         zoomCur += (zoomTarget() - zoomCur) * 0.25
         let zEff = CGFloat(zoomCur) * (cfgStab ? 1.12 : 1.0)
-        let roll = cfgGimbal ? CGFloat(rollCorr) : 0
+        rollSm += (rollCorr - rollSm) * 0.5
+        let roll = cfgGimbal ? CGFloat(rollSm) : 0
         let fill = cos(abs(roll)) + sin(abs(roll)) * (W / H)    // hệ số phóng để không lộ góc đen khi xoay
         let w = 1 / (zEff * fill)
 
@@ -258,7 +261,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         ciContext.render(compose(src, W, H, p, CGFloat(outW), CGFloat(outH)), to: ob)
 
         display(ob, pts: pts)
-        if recording { record(ob, pts: pts) }
+        record(ob, pts: pts)
 
         // 4) Cập nhật giao diện
         let z = zoomCur
@@ -352,10 +355,15 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     // ===== Ghi video =====
     private func startRecording() {
-        queue.async {
+        isRecording = true; recSeconds = 0
+        recTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.recSeconds += 1 }
+        DispatchQueue.global(qos: .userInitiated).async {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("dolly-\(Int(Date().timeIntervalSince1970)).mov")
             try? FileManager.default.removeItem(at: url)
-            guard let w = try? AVAssetWriter(url: url, fileType: .mov) else { return }
+            guard let w = try? AVAssetWriter(url: url, fileType: .mov) else {
+                DispatchQueue.main.async { self.isRecording = false; self.recTimer?.invalidate() }
+                return
+            }
             let vs: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: self.outW, AVVideoHeightKey: self.outH,
                                      AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 16_000_000]]
             let vi = AVAssetWriterInput(mediaType: .video, outputSettings: vs)
@@ -364,29 +372,29 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey as String: self.outW, kCVPixelBufferHeightKey as String: self.outH])
             w.add(vi)
-            self.aIn = nil
+            var ai: AVAssetWriterInput?
             if let ao = self.audioOut, let st = ao.recommendedAudioSettingsForAssetWriter(writingTo: .mov) {
-                let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: st)
-                ai.expectsMediaDataInRealTime = true
-                if w.canAdd(ai) { w.add(ai); self.aIn = ai }
+                let a = AVAssetWriterInput(mediaType: .audio, outputSettings: st)
+                a.expectsMediaDataInRealTime = true
+                if w.canAdd(a) { w.add(a); ai = a }
             }
             w.startWriting()
-            self.writer = w; self.vIn = vi; self.adaptor = ad
+            self.recLock.lock()
+            self.writer = w; self.vIn = vi; self.aIn = ai; self.adaptor = ad
             self.sessionStarted = false; self.recording = true
-            DispatchQueue.main.async {
-                self.isRecording = true; self.recSeconds = 0
-                self.recTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.recSeconds += 1 }
-            }
+            self.recLock.unlock()
         }
     }
 
     private func record(_ pb: CVPixelBuffer, pts: CMTime) {
-        guard let w = writer, let vi = vIn, let ad = adaptor, w.status == .writing else { return }
+        recLock.lock(); defer { recLock.unlock() }
+        guard recording, let w = writer, let vi = vIn, let ad = adaptor, w.status == .writing else { return }
         if !sessionStarted { w.startSession(atSourceTime: pts); sessionStarted = true; startPTS = pts }
         if vi.isReadyForMoreMediaData { ad.append(pb, withPresentationTime: pts) }
     }
 
     private func appendAudio(_ sb: CMSampleBuffer) {
+        recLock.lock(); defer { recLock.unlock() }
         guard recording, sessionStarted, let ai = aIn, writer?.status == .writing else { return }
         if CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sb), startPTS) < 0 { return }
         if ai.isReadyForMoreMediaData { ai.append(sb) }
@@ -395,15 +403,16 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private func stopRecording() {
         recTimer?.invalidate(); recTimer = nil
         isRecording = false
-        queue.async {
-            guard self.recording, let w = self.writer else { return }
-            self.recording = false
-            self.vIn?.markAsFinished(); self.aIn?.markAsFinished()
-            let url = w.outputURL
-            let started = self.sessionStarted
-            self.writer = nil; self.vIn = nil; self.aIn = nil; self.adaptor = nil
-            if !started { w.cancelWriting(); return }
-            w.finishWriting { self.saveVideo(url) }
+        recLock.lock()
+        let w = writer, vi = vIn, ai = aIn, started = sessionStarted
+        recording = false; writer = nil; vIn = nil; aIn = nil; adaptor = nil
+        recLock.unlock()
+        guard let wr = w else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            vi?.markAsFinished(); ai?.markAsFinished()
+            if !started { wr.cancelWriting(); return }
+            let url = wr.outputURL
+            wr.finishWriting { self.saveVideo(url) }
         }
     }
 

@@ -107,18 +107,19 @@ struct ContentView: View {
     private var controls: some View {
         ZStack {
             VStack {
-                HStack(alignment: .top) {
-                    chip(String(format: "%.2f×", e.zoom))
-                    Spacer()
-                    if e.isRecording { chip(String(format: "● %02d:%02d", e.recSeconds / 60, e.recSeconds % 60)).foregroundColor(.red) }
-                    Spacer()
-                    Button { showSettings.toggle() } label: {
-                        Image(systemName: "gearshape.fill").font(.system(size: 18)).frame(width: 40, height: 40)
-                            .background(Color.black.opacity(0.5)).clipShape(Circle())
+                ZStack(alignment: .top) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            chip(String(format: "%.2f×", e.zoom))
+                            Button { showSettings.toggle() } label: {
+                                Image(systemName: "gearshape.fill").font(.system(size: 18)).frame(width: 40, height: 40)
+                                    .background(Color.black.opacity(0.5)).clipShape(Circle())
+                            }
+                            if showSettings { settings }
+                        }
+                        Spacer()
                     }
-                }
-                if showSettings {
-                    HStack { Spacer(); settings }
+                    if e.isRecording { chip(String(format: "● %02d:%02d", e.recSeconds / 60, e.recSeconds % 60)).foregroundColor(.red) }
                 }
                 Spacer()
                 if !hint.isEmpty {
